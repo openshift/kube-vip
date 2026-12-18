@@ -60,9 +60,15 @@ func ApplySNAT(podIP, vipIP, service, destinationPorts string, ignoreCIDR []stri
 
 // ApplySNATWithTable applies an egress SNAT rule in the configured table.
 func ApplySNATWithTable(podIP, vipIP, service, destinationPorts string, ignoreCIDR []string, allowCIDR []string, IPv6 bool, tableName string) error {
+	_, err := AddSNATRules(podIP, vipIP, service, destinationPorts, ignoreCIDR, allowCIDR, IPv6, tableName)
+	return err
+}
+
+// AddSNATRules applies SNAT and returns the number of rules committed for the VIP.
+func AddSNATRules(podIP, vipIP, service, destinationPorts string, ignoreCIDR, allowCIDR []string, IPv6 bool, tableName string) (int, error) {
 	conn, err := nftables.New()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	resolvedTableName := egressTableName(tableName, IPv6)
@@ -78,67 +84,56 @@ func ApplySNATWithTable(podIP, vipIP, service, destinationPorts string, ignoreCI
 	conn.AddChain(GetSNatChainForTable(IPv6, service, tableName))
 	err = conn.Flush()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	portExpressions, err := portSet(conn, IPv6, destinationPorts, tableName)
+	rules, err := buildSNATRules(conn, podIP, vipIP, service, destinationPorts, ignoreCIDR, allowCIDR, IPv6, tableName)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	var rule *nftables.Rule
-	if len(portExpressions) != 0 {
-		for x := range portExpressions {
-			// Create our nftables rule
-			if len(allowCIDR) == 0 {
-				// No allowed CIDRs
-				rule, err = CreateRuleForTable(podIP, vipIP, service, ignoreCIDR, "", conn, IPv6, portExpressions[x], tableName)
-				if err != nil {
-					return err
-				}
-				slog.Debug("[egress]", "table", rule.Table.Name, "chain", rule.Chain.Name, "expr", rule.Exprs)
-				conn.AddRule(rule) // Add the rule
-			} else {
-				// Create a rule for each allowed CIDR
-				for y := range allowCIDR {
-					rule, err = CreateRuleForTable(podIP, vipIP, service, ignoreCIDR, allowCIDR[y], conn, IPv6, portExpressions[x], tableName)
-					if err != nil {
-						return err
-					}
-					slog.Debug("[egress]", "table", rule.Table.Name, "chain", rule.Chain.Name, "expr", rule.Exprs)
-					conn.AddRule(rule) // Add the rule
-				}
-			}
-
-		}
-	} else {
-		// Create our nftables rule
-		if len(allowCIDR) == 0 {
-			// No allowed CIDRs
-			rule, err = CreateRuleForTable(podIP, vipIP, service, ignoreCIDR, "", conn, IPv6, nil, tableName)
-			if err != nil {
-				return err
-			}
-			slog.Debug("[egress]", "table", rule.Table.Name, "chain", rule.Chain.Name, "expr", rule.Exprs)
-			conn.AddRule(rule) // Add the rule
-		} else {
-			// Create a rule for each allowed CIDR
-			for y := range allowCIDR {
-				rule, err = CreateRuleForTable(podIP, vipIP, service, ignoreCIDR, allowCIDR[y], conn, IPv6, nil, tableName)
-				if err != nil {
-					return err
-				}
-				slog.Debug("[egress]", "table", rule.Table.Name, "chain", rule.Chain.Name, "expr", rule.Exprs)
-				conn.AddRule(rule) // Add the rule
-			}
-		}
+	for _, rule := range rules {
+		slog.Debug("[egress]", "table", rule.Table.Name, "chain", rule.Chain.Name, "expr", rule.Exprs)
+		conn.AddRule(rule)
 	}
 
 	err = conn.Flush() // Commit the rule to nftables
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	return conn.CloseLasting() // Close out any remaining netlink communication
+	return len(rules), conn.CloseLasting()
+}
+
+// buildSNATRules queues the sets required by the SNAT rules and returns the
+// rules for the caller to add to the same nftables transaction.
+func buildSNATRules(conn *nftables.Conn, podIP, vipIP, service, destinationPorts string, ignoreCIDR, allowCIDR []string, IPv6 bool, tableName string) ([]*nftables.Rule, error) {
+	allowedCIDRs := allowCIDR
+	if len(allowedCIDRs) == 0 {
+		allowedCIDRs = []string{""}
+	}
+
+	var rules []*nftables.Rule
+	for _, allowedCIDR := range allowedCIDRs {
+		// Anonymous sets can only be bound to one rule, so each allowed CIDR
+		// needs its own destination-port sets and lookup expressions.
+		portExpressions, err := portSet(conn, IPv6, destinationPorts, tableName)
+		if err != nil {
+			return nil, err
+		}
+		if len(portExpressions) == 0 {
+			portExpressions = [][]expr.Any{nil}
+		}
+
+		for _, portExpression := range portExpressions {
+			rule, err := CreateRuleForTable(podIP, vipIP, service, ignoreCIDR, allowedCIDR, conn, IPv6, portExpression, tableName)
+			if err != nil {
+				return nil, err
+			}
+			rules = append(rules, rule)
+		}
+	}
+
+	return rules, nil
 }
 
 func portSet(conn *nftables.Conn, IPv6 bool, destinationPorts, tableName string) (setExpression [][]expr.Any, err error) {
@@ -1176,7 +1171,7 @@ func ApplyDNAT(
 	dnatMapElements := make([]nftables.SetElement, len(parsedTargets))
 	for i, t := range parsedTargets {
 		dnatMapElements[i] = nftables.SetElement{
-			Key: binaryutil.BigEndian.PutUint32(uint32(i)), //nolint:gosec
+			Key: binaryutil.NativeEndian.PutUint32(uint32(i)), //nolint:gosec
 			Val: ipToBytes(t.ip, IPv6),
 		}
 	}

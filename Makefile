@@ -5,7 +5,7 @@ TARGET := kube-vip
 .DEFAULT_GOAL := $(TARGET)
 
 # These will be provided to the target
-VERSION := v1.2.3
+VERSION := v1.3.2
 
 BUILD := `git rev-parse HEAD`
 
@@ -16,12 +16,15 @@ TARGETOS=linux
 LDFLAGS=-ldflags "-s -w -X=main.Version=$(VERSION) -X=main.Build=$(BUILD) -extldflags -static"
 DOCKERTAG ?= $(VERSION)
 REPOSITORY ?= docker.io/plndr
-GO_VERSION := 1.26.6
+GO_VERSION := $(word 2,$(shell grep '^go ' go.mod))
 K8S_VERSION ?= v1.35.0
 GINKGO_ARGS ?=
 GINKGO_PROCS ?=
 GINKGO_PARALLEL := $(if $(GINKGO_PROCS),--procs=$(GINKGO_PROCS),-p)
 BUILDX_CACHE_FLAGS ?=
+# Platforms that release binaries are built for, matching the published container images (linux/arm is ARMv7)
+RELEASE_PLATFORMS ?= linux/amd64 linux/arm64 linux/arm linux/ppc64le linux/s390x
+RELEASE_DIR ?= dist
 
 # Module mode for the test targets. Some CI builder images (e.g. the OpenShift
 # ART golang builder) export GOFLAGS=-mod=vendor, which breaks `go test` in this
@@ -42,6 +45,7 @@ build: $(TARGET)
 
 clean:
 	@rm -f $(TARGET)
+	@rm -rf $(RELEASE_DIR)
 
 install:
 	@echo Building and Installing project
@@ -49,6 +53,19 @@ install:
 
 uninstall: clean
 	@rm -f $$(which ${TARGET})
+
+# Build a static binary named $(TARGET)-<os>-<arch> for every platform in RELEASE_PLATFORMS,
+# plus a SHA-256 checksum file covering them, into RELEASE_DIR
+release-binaries:
+	@rm -rf $(RELEASE_DIR)
+	@mkdir -p $(RELEASE_DIR)
+	@for platform in $(RELEASE_PLATFORMS); do \
+		os=$${platform%%/*}; arch=$${platform#*/}; \
+		echo "Building $(TARGET) $(VERSION) for $$os/$$arch"; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=7 go build -trimpath $(LDFLAGS) -o $(RELEASE_DIR)/$(TARGET)-$$os-$$arch || exit 1; \
+	done
+	@cd $(RELEASE_DIR) && sha256sum $(TARGET)-* > $(TARGET)-checksums.txt
+	@echo Release binaries written to $(RELEASE_DIR)
 
 demo:
 	@cd demo
@@ -156,6 +173,9 @@ e2e-tests-rt: get-whoami
 
 e2e-tests-bgp: get-whoami get-gobgp
 	GOMAXPROCS=4 TEST_MODE=bgp K8S_IMAGE_PATH=kindest/node:$(K8S_VERSION) E2E_IMAGE_PATH=$(REPOSITORY)/$(TARGET):$(DOCKERTAG) go run github.com/onsi/ginkgo/v2/ginkgo --tags=e2e -v $(GINKGO_PARALLEL) $(GINKGO_ARGS) ./testing/e2e
+
+e2e-tests-etcd: get-whoami
+	GOMAXPROCS=4 K8S_IMAGE_PATH=kindest/node:$(K8S_VERSION) E2E_IMAGE_PATH=$(REPOSITORY)/$(TARGET):$(DOCKERTAG) go run github.com/onsi/ginkgo/v2/ginkgo --tags=e2e -v $(GINKGO_PARALLEL) $(GINKGO_ARGS) ./testing/e2e/etcd
 
 e2e-tests: e2e-tests-arp e2e-tests-rt e2e-tests-bgp
 

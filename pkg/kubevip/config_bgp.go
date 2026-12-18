@@ -2,58 +2,172 @@ package kubevip
 
 import (
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 
 	"github.com/kube-vip/kube-vip/pkg/utils"
 	api "github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/pkg/packet/bmp"
 
 	"github.com/vishvananda/netlink"
 )
 
 // Peer defines a BGP Peer
 type BGPPeer struct {
-	Address      string
-	Port         uint16
-	Interface    string
-	AS           uint32
-	Password     string
-	MultiHop     bool
-	MpbgpNexthop string
-	MpbgpIPv4    string
-	MpbgpIPv6    string
+	Address      string `yaml:"address"`
+	Port         uint16 `yaml:"port"`
+	Interface    string `yaml:"interface"`
+	AS           uint32 `yaml:"as"`
+	Password     string `yaml:"password"`
+	MultiHop     bool   `yaml:"multiHop"`
+	MpbgpNexthop string `yaml:"mpbgpNexthop"`
+	MpbgpIPv4    string `yaml:"mpbgpIPv4"`
+	MpbgpIPv6    string `yaml:"mpbgpIPv6"`
 
 	// BFD Configuration
-	BFDEnabled          bool
-	BFDReceiveInterval  uint32
-	BFDTransmitInterval uint32
-	BFDDetectMultiplier uint32
+	BFDEnabled          bool   `yaml:"bfdEnabled"`
+	BFDReceiveInterval  uint32 `yaml:"bfdReceiveInterval"`
+	BFDTransmitInterval uint32 `yaml:"bfdTransmitInterval"`
+	BFDDetectMultiplier uint32 `yaml:"bfdDetectMultiplier"`
 }
 
 // Config defines the BGP server configuration
 type BGPConfig struct {
-	AS           uint32
-	RouterID     string
-	SourceIP     string
-	SourceIF     string
-	MpbgpNexthop string
-	MpbgpIPv4    string
-	MpbgpIPv6    string
+	AS           uint32 `yaml:"as"`
+	RouterID     string `yaml:"routerID"`
+	SourceIP     string `yaml:"sourceIP"`
+	SourceIF     string `yaml:"sourceIF"`
+	MpbgpNexthop string `yaml:"mpbgpNexthop"`
+	MpbgpIPv4    string `yaml:"mpbgpIPv4"`
+	MpbgpIPv6    string `yaml:"mpbgpIPv6"`
 
-	HoldTime          uint64
-	KeepaliveInterval uint64
+	HoldTime          uint64 `yaml:"holdTime"`
+	KeepaliveInterval uint64 `yaml:"keepaliveInterval"`
 
-	Peers []BGPPeer
+	Peers []BGPPeer `yaml:"peers"`
 
-	Zebra ZebraConfig
+	Zebra ZebraConfig `yaml:"zebra"`
+
+	BMP BMPConfig `yaml:"bmp"`
 }
 
 // Defines Zebra connection configuration. More on the topic - https://github.com/osrg/gobgp/blob/master/docs/sources/zebra.md#configuration
 type ZebraConfig struct {
-	Enabled      bool
-	URL          string
-	Version      uint32
-	SoftwareName string
+	Enabled      bool   `yaml:"enabled"`
+	URL          string `yaml:"url"`
+	Version      uint32 `yaml:"version"`
+	SoftwareName string `yaml:"softwareName"`
+}
+
+// BMPConfig defines the BGP Monitoring Protocol (RFC 7854) stations that the
+// BGP server reports its peers and routes to.
+type BMPConfig struct {
+	// Servers are the BMP stations, each written as <IPv4 address>[:<port>] or
+	// [<IPv6 address>][:<port>]. The port defaults to 11019.
+	Servers []string `yaml:"servers"`
+	// Policy selects the routes reported in Route Monitoring messages, one of
+	// pre-policy, post-policy, local-rib or all. Defaults to local-rib.
+	Policy string `yaml:"policy"`
+	// StatisticsTimeout is the interval in seconds between Statistics Reports,
+	// 0 disables them. Other values must be between 15 and 65535.
+	StatisticsTimeout uint16 `yaml:"statisticsTimeout"`
+}
+
+const (
+	// BMPPolicyPrePolicy reports the routes received from each peer before import policy is applied
+	BMPPolicyPrePolicy = "pre-policy"
+	// BMPPolicyPostPolicy reports the routes received from each peer after import policy is applied
+	BMPPolicyPostPolicy = "post-policy"
+	// BMPPolicyLocalRIB reports the best routes in the local RIB, including the VIP routes kube-vip advertises
+	BMPPolicyLocalRIB = "local-rib"
+	// BMPPolicyAll reports pre-policy, post-policy and local-rib routes
+	BMPPolicyAll = "all"
+
+	// bmpMinStatisticsTimeout is the shortest Statistics Report interval GoBGP accepts
+	bmpMinStatisticsTimeout = 15
+)
+
+var bmpPolicies = map[string]api.AddBmpRequest_MonitoringPolicy{
+	BMPPolicyPrePolicy:  api.AddBmpRequest_MONITORING_POLICY_PRE,
+	BMPPolicyPostPolicy: api.AddBmpRequest_MONITORING_POLICY_POST,
+	BMPPolicyLocalRIB:   api.AddBmpRequest_MONITORING_POLICY_LOCAL,
+	BMPPolicyAll:        api.AddBmpRequest_MONITORING_POLICY_ALL,
+}
+
+// ParseBMPServers converts BMP stations written as <IPv4 address>[:<port>] or
+// [<IPv6 address>][:<port>] into their addresses, using port 11019 when none
+// is given. Surrounding whitespace is ignored and duplicates are rejected.
+func ParseBMPServers(servers []string) ([]netip.AddrPort, error) {
+	addresses := make([]netip.AddrPort, 0, len(servers))
+	for _, server := range servers {
+		address, err := parseBMPServer(strings.TrimSpace(server))
+		if err != nil {
+			return nil, err
+		}
+		for _, existing := range addresses {
+			if existing == address {
+				return nil, fmt.Errorf("BMP server %s is configured more than once", address)
+			}
+		}
+		addresses = append(addresses, address)
+	}
+	return addresses, nil
+}
+
+func parseBMPServer(server string) (netip.AddrPort, error) {
+	if address, err := netip.ParseAddrPort(server); err == nil {
+		if address.Port() == 0 {
+			return netip.AddrPort{}, fmt.Errorf("BMP server %q is invalid, the port must be between 1 and 65535", server)
+		}
+		return address, nil
+	}
+
+	host := server
+	bracketed := strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]")
+	if bracketed {
+		host = server[1 : len(server)-1]
+	}
+	address, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("BMP server %q is invalid, expected <IPv4 address>[:<port>] or [<IPv6 address>][:<port>]", server)
+	}
+	if address.Is6() != bracketed {
+		return netip.AddrPort{}, fmt.Errorf("BMP server %q is invalid, IPv6 addresses must be enclosed in square brackets and IPv4 addresses must not", server)
+	}
+	return netip.AddrPortFrom(address, bmp.BMP_DEFAULT_PORT), nil
+}
+
+// ParseBMPPolicy converts a BMP route monitoring policy name into its GoBGP
+// value. An empty policy selects local-rib.
+func ParseBMPPolicy(policy string) (api.AddBmpRequest_MonitoringPolicy, error) {
+	if policy == "" {
+		policy = BMPPolicyLocalRIB
+	}
+	value, ok := bmpPolicies[strings.ToLower(strings.TrimSpace(policy))]
+	if !ok {
+		return 0, fmt.Errorf("BMP route monitoring policy %q is invalid, expected one of %s, %s, %s or %s",
+			policy, BMPPolicyPrePolicy, BMPPolicyPostPolicy, BMPPolicyLocalRIB, BMPPolicyAll)
+	}
+	return value, nil
+}
+
+// Parse validates the BMP settings and returns the stations and the route
+// monitoring policy to configure the BGP server with.
+func (c BMPConfig) Parse() ([]netip.AddrPort, api.AddBmpRequest_MonitoringPolicy, error) {
+	servers, err := ParseBMPServers(c.Servers)
+	if err != nil {
+		return nil, 0, err
+	}
+	policy, err := ParseBMPPolicy(c.Policy)
+	if err != nil {
+		return nil, 0, err
+	}
+	if c.StatisticsTimeout != 0 && c.StatisticsTimeout < bmpMinStatisticsTimeout {
+		return nil, 0, fmt.Errorf("BMP statistics timeout %d is invalid, it must be 0 to disable Statistics Reports or between %d and 65535 seconds",
+			c.StatisticsTimeout, bmpMinStatisticsTimeout)
+	}
+	return servers, policy, nil
 }
 
 // BGP Peer layout is as follows:
@@ -64,7 +178,7 @@ type ZebraConfig struct {
 // <password> - Optional password for BGP authentication (e.g. secret)
 // <multihop> - Optional flag to indicate if this is a multihop peer (true/false, default: false)
 // <port> - Optional BGP port number (default: 179)
-// <optional mpbgp options> - Optional MP-BGP parameters in the format of key=value pairs separated by ';' (e.g. mpbgp_nexthop=auto_sourceif;mpbgp_ipv4=)
+// <optional mpbgp options> - Optional MP-BGP parameters in the format of key=value pairs separated by ';' (e.g. mpbgp_nexthop=auto_sourceif;mpbgp_ipv4=). An IPv6 address has to be enclosed in square brackets, like the address of the peer (e.g. mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00:100:64::10])
 // <BFD options> - Optional BFD parameters (if any) in the format of semicolon-separated values (enable, receive_interval, transmit_interval, detect_multiplier) (e.g. true;300;300;3)
 
 // ParseBGPPeerConfig - take a string and parses it into an array of peers
@@ -97,7 +211,17 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 			peerStr = peerStr[unnumberedEndPos+1:]
 		}
 
-		peer := strings.Split(peerStr, ":")
+		// The first five fields never hold a colon. The MP-BGP and BFD options that follow
+		// them can hold an IPv6 address in square brackets, which must not be split.
+		peer := strings.SplitN(peerStr, ":", 6)
+		if len(peer) == 6 {
+			peer = append(peer[:5], splitBGPPeerOptions(peer[5])...)
+		}
+		// More fields than <BFD options> means an option held a colon outside of square
+		// brackets, such as an IPv6 address written without them. Its value would be cut short.
+		if len(peer) > 7 {
+			return nil, fmt.Errorf("BGP Peer has too many fields [%s]", strings.Join(peer[5:], ":"))
+		}
 		if len(peer) < 2 && !isUnnumberedPeer {
 			return nil, fmt.Errorf("mandatory peering params <host>:<AS> incomplete")
 		}
@@ -165,6 +289,17 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 					mpbgpIPv4 = c[1]
 				case "mpbgp_ipv6":
 					mpbgpIPv6 = c[1]
+					// The address holds the separator of the fields, so it has to be enclosed
+					// in square brackets, like the address of the peer
+					if mpbgpIPv6 != "" {
+						if !strings.HasPrefix(mpbgpIPv6, "[") {
+							return nil, fmt.Errorf("mpbgp_ipv6 address must be enclosed in square brackets (e.g. mpbgp_ipv6=[fd00::1]) [%s]", strings.Join(peer[5:], ":"))
+						}
+						mpbgpIPv6, err = trimIPv6Brackets(mpbgpIPv6)
+						if err != nil {
+							return nil, fmt.Errorf("mpbgp_ipv6: %w [%s]", err, strings.Join(peer[5:], ":"))
+						}
+					}
 				default:
 					return nil, fmt.Errorf("peer configuration parameter '%s' is not supported", c[0])
 				}
@@ -229,6 +364,70 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 		bgpPeers = append(bgpPeers, peerConfig)
 	}
 	return
+}
+
+// trimIPv6Brackets removes the square brackets around an IPv6 address (e.g. [fd00::1]).
+// A value without any square bracket is returned as it is. Empty brackets, or square
+// brackets anywhere else or only one of them, are an error.
+func trimIPv6Brackets(value string) (string, error) {
+	if !strings.ContainsAny(value, "[]") {
+		return value, nil
+	}
+	inner, ok := strings.CutPrefix(value, "[")
+	if ok {
+		inner, ok = strings.CutSuffix(inner, "]")
+	}
+	if !ok || strings.ContainsAny(inner, "[]") {
+		return "", fmt.Errorf("IPv6 address must be enclosed in exactly one pair of square brackets (e.g. [fd00::1]) [%s]", value)
+	}
+	if inner == "" {
+		return "", fmt.Errorf("IPv6 address in square brackets is empty [%s]", value)
+	}
+	return inner, nil
+}
+
+// trimMpbgpIPv6Brackets removes the square brackets around the MP-BGP IPv6 addresses of
+// a configuration (global, bgpPeerConfig and every peer), so that they are written the same
+// way as in bgp_peers and in the mpbgp_ipv6 environment variable.
+func trimMpbgpIPv6Brackets(config *Config) error {
+	addresses := []*string{&config.BGPConfig.MpbgpIPv6, &config.BGPPeerConfig.MpbgpIPv6}
+	for i := range config.BGPConfig.Peers {
+		addresses = append(addresses, &config.BGPConfig.Peers[i].MpbgpIPv6)
+	}
+	for _, address := range addresses {
+		trimmed, err := trimIPv6Brackets(*address)
+		if err != nil {
+			return fmt.Errorf("mpbgpIPv6: %w", err)
+		}
+		*address = trimmed
+	}
+	return nil
+}
+
+// splitBGPPeerOptions splits the MP-BGP and BFD options of a peer at the colons.
+// A colon inside square brackets is not a separator, so that an option can
+// hold an IPv6 address (e.g. mpbgp_ipv6=[fd00::1]).
+func splitBGPPeerOptions(options string) []string {
+	var fields []string
+
+	start := 0
+	inBrackets := false
+	for i := 0; i < len(options); i++ {
+		switch options[i] {
+		case '[':
+			// A bracket that is never closed doesn't enclose anything
+			inBrackets = strings.IndexByte(options[i:], ']') != -1
+		case ']':
+			inBrackets = false
+		case ':':
+			if !inBrackets {
+				fields = append(fields, options[start:i])
+				start = i + 1
+			}
+		}
+	}
+
+	return append(fields, options[start:])
 }
 
 func (p *BGPPeer) FindMpbgpAddresses(ap *api.Peer, server *BGPConfig) (string, string, error) {

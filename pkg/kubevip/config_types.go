@@ -4,6 +4,10 @@ package kubevip
 type Config struct {
 	// Logging, settings
 	Logging int32 `yaml:"logging"`
+	// LogFormat selects text (the default) or JSON log output.
+	LogFormat string `yaml:"logFormat"`
+	// LogTimestampFormat selects RFC3339 (the default) or Unix milliseconds in JSON logs.
+	LogTimestampFormat string `yaml:"logTimestampFormat"`
 
 	// EnableARP, will use ARP to advertise the VIP address
 	EnableARP bool `yaml:"enableARP"`
@@ -64,20 +68,20 @@ type Config struct {
 	LoseLeadershipTimeoutSeconds int `yaml:"loseLeadershipTimeoutSeconds"`
 
 	// Annotations will define if we're going to wait and lookup configuration from Kubernetes node annotations
-	Annotations string
+	Annotations string `yaml:"annotations"`
 
 	// LeaderElectionType defines the backend to run the leader election: kubernetes or etcd. Defaults to kubernetes.
 	// Etcd doesn't support load balancer mode (EnableLoadBalancer=true) or any other feature that depends on the kube-api server.
 	LeaderElectionType string `yaml:"leaderElectionType"`
 
 	// KubernetesLeaderElection defines the settings around Kubernetes KubernetesLeaderElection
-	KubernetesLeaderElection
+	KubernetesLeaderElection `yaml:",inline"`
 
 	// Etcd defines all the settings for the etcd client.
-	Etcd Etcd
+	Etcd Etcd `yaml:"etcd"`
 
 	// AddPeersAsBackends, this will automatically add RAFT peers as backends to a loadbalancer
-	AddPeersAsBackends bool `yaml:"addPeersAsBackends"`
+	AddPeersAsBackends bool `yaml:"-"`
 
 	// VIP is the Virtual IP address exposed for the cluster (TODO: deprecate)
 	VIP string `yaml:"vip"`
@@ -107,10 +111,10 @@ type Config struct {
 	NodeName string `yaml:"leaseNodeName"`
 
 	// SingleNode will start the cluster as a single Node (Raft disabled)
-	SingleNode bool `yaml:"singleNode"`
+	SingleNode bool `yaml:"-"`
 
 	// StartAsLeader, this will start this node as the leader before other nodes connect
-	StartAsLeader bool `yaml:"startAsLeader"`
+	StartAsLeader bool `yaml:"-"`
 
 	// Interface is the network interface to bind to (default: First Adapter)
 	Interface string `yaml:"interface,omitempty"`
@@ -136,7 +140,7 @@ type Config struct {
 	// Routing Table Type, what sort of route should be added to the routing table
 	RoutingTableType int `yaml:"routingTableType"`
 
-	// Routing Protocol, value that will be used as protocol when creating rutes
+	// Routing Protocol, value that will be used as protocol when creating routes
 	RoutingProtocol int `yaml:"routingProtocol"`
 
 	// Clean routing table of redundant routes on start
@@ -146,33 +150,46 @@ type Config struct {
 	SkipDAD bool `yaml:"skipDAD"`
 
 	// BGP Configuration
-	BGPConfig     BGPConfig
-	BGPPeerConfig BGPPeer
-	BGPPeers      []string
+	BGPConfig     BGPConfig `yaml:"bgpConfig"`
+	BGPPeerConfig BGPPeer   `yaml:"bgpPeerConfig"`
+	BGPPeers      []string  `yaml:"-"`
 
-	// ControlPlaneHealthCheck configures HTTP polling of the control plane when using BGP without
-	// leader election. If the health check fails, the BGP route will be withdrawn.
+	// ControlPlaneHealthCheck configures HTTP polling of the control plane.
+	// Failed checks trigger BGP route withdrawal or ARP leadership loss.
 	ControlPlaneHealthCheck HealthCheck `yaml:"controlPlaneHealthCheck,omitempty"`
 
 	// LoadBalancers are the various services we can load balance over
-	LoadBalancers []LoadBalancer `yaml:"loadBalancers,omitempty"`
+	LoadBalancers []LoadBalancer `yaml:"-"`
 
 	// The hostport used to expose Prometheus metrics over an HTTP server
 	PrometheusHTTPServer string `yaml:"prometheusHTTPServer,omitempty"`
 
+	// EnablePprof exposes the net/http/pprof profiling endpoints (debug only).
+	// They are unauthenticated, so this is off by default.
+	EnablePprof bool `yaml:"enablePprof,omitempty"`
+
+	// The hostport used to expose the pprof endpoints, separate from the
+	// metrics server so profiling can stay on loopback while metrics remain
+	// scrapable. Only used when EnablePprof is set.
+	PprofHTTPServer string `yaml:"pprofHTTPServer,omitempty"`
+
 	// Egress configuration
 
 	// EgressPodCidr, this contains the pod cidr range to ignore Egress
-	EgressPodCidr string
+	EgressPodCidr string `yaml:"egressPodCidr"`
 
 	// EgressServiceCidr, this contains the service cidr range to ignore
-	EgressServiceCidr string
+	EgressServiceCidr string `yaml:"egressServiceCidr"`
 
 	// EnableInternalSNAT, this will enable the internal SNAT rule that kube-vip adds to the egress chain
-	EnableInternalSNAT bool
+	EnableInternalSNAT bool `yaml:"enableInternalSNAT"`
 
 	// EgressWithNftables, this will use the iptables-nftables OVER iptables
-	EgressWithNftables bool
+	EgressWithNftables bool `yaml:"egressWithNftables"`
+
+	// EgressVerificationInterval is the interval in seconds between native SNAT rule checks.
+	// Zero uses DefaultEgressVerificationInterval.
+	EgressVerificationInterval uint32 `yaml:"egressVerificationInterval,omitempty"`
 
 	// ServicesLeaseName, this will set the lease name for services leader in arp mode
 	ServicesLeaseName string `yaml:"servicesLeaseName"`
@@ -181,17 +198,17 @@ type Config struct {
 	K8sConfigFile string `yaml:"k8sConfigFile"`
 
 	// DNSMode, this will set the mode DSN lookup will be performed (first, ipv4, ipv6, dual)
-	DNSMode string `yaml:"dnsDualStackMode"`
+	DNSMode string `json:"dnsDualStackMode" yaml:"dnsDualStackMode"`
 
 	// IsDualStack reports if service is DualStack.
-	IsDualStack bool
+	IsDualStack bool `yaml:"-"`
 
 	// RequireDualStack defines if DualStack is required for the service. Based on service's Spec.ipFamilyPolicy field.
-	RequireDualStack bool
+	RequireDualStack bool `yaml:"-"`
 
 	// DNSMode, this will set the mode DHCP lookup will be performed for DDNS (ipv4, ipv6, dual). By default will be the same as DNSMode.
 	// If DNSMode is 'first', IPv4 will be used.
-	DHCPMode string `yaml:"dhcpDualStackMode"`
+	DHCPMode string `json:"dhcpDualStackMode" yaml:"dhcpDualStackMode"`
 
 	// DisableServiceUpdates, if true, kube-vip will only advertise service, but it will not update service's Status.LoadBalancer.Ingress slice
 	DisableServiceUpdates bool `yaml:"disableServiceUpdates"`
@@ -223,7 +240,7 @@ type Config struct {
 	EgressClean bool `yaml:"egressClean"`
 
 	// ConfigFile defines the path to a JSON/YAML configuration file
-	ConfigFile string `yaml:"configFile"`
+	ConfigFile string `yaml:"-"`
 
 	// DHCPBackoffAttempts defines how many times will DHCP client try to obtain address (unlimited when 0)
 	DHCPBackoffAttempts uint `yaml:"dhcpBackoffAttempts"`
@@ -244,41 +261,54 @@ type KubernetesLeaderElection struct {
 	LeaseName string `yaml:"leaseName"`
 
 	// Lease Duration - length of time a lease can be held for
-	LeaseDuration int
+	LeaseDuration int `yaml:"leaseDuration"`
 
 	// RenewDeadline - length of time a host can attempt to renew its lease
-	RenewDeadline int
+	RenewDeadline int `yaml:"renewDeadline"`
 
 	// RetryPeriod - length of time (in seconds) the LeaderElector clients should wait between tries of actions
-	RetryPeriod int
+	RetryPeriod int `yaml:"retryPeriod"`
 
 	// LeaseAnnotations - annotations which will be given to the lease object
-	LeaseAnnotations map[string]string
+	LeaseAnnotations map[string]string `yaml:"leaseAnnotations"`
 }
 
 // Etcd defines all the settings for the etcd client.
 type Etcd struct {
-	CAFile         string
-	ClientCertFile string
-	ClientKeyFile  string
-	Endpoints      []string
+	CAFile         string   `yaml:"caFile"`
+	ClientCertFile string   `yaml:"clientCertFile"`
+	ClientKeyFile  string   `yaml:"clientKeyFile"`
+	Endpoints      []string `yaml:"endpoints"`
 }
 
-// HealthCheck defines HTTP health-check settings for control-plane polling when using BGP
-// without leader election.
+const (
+	DefaultControlPlaneHealthCheckPeriodSeconds    = 5
+	DefaultControlPlaneHealthCheckFailureThreshold = 3
+)
+
+// HealthCheck defines HTTP health-check settings for control-plane polling.
 type HealthCheck struct {
-	// Address is the URL to poll to check the health of the control-plane. If the health
-	// check fails, the BGP route will be withdrawn.
+	// Address is the URL to poll to check the health of the control plane.
 	Address string `yaml:"address"`
 	// PeriodSeconds is the interval in seconds between health checks.
 	PeriodSeconds int `yaml:"periodSeconds"`
 	// TimeoutSeconds is the timeout per health check request. If a request takes longer
 	// than this timeout, the health check is considered failed.
 	TimeoutSeconds int `yaml:"timeoutSeconds"`
-	// FailureThreshold is the number of consecutive failures before route withdrawal.
+	// FailureThreshold is the number of consecutive failures before
+	// BGP route withdrawal or ARP leadership loss.
 	FailureThreshold int `yaml:"failureThreshold"`
 	// CAPath is the CA certificate path used for TLS verification when Address is an HTTPS URL.
 	CAPath string `yaml:"caPath"`
+	// ClientCertPath is an optional PEM-encoded client certificate used to authenticate HTTPS health checks.
+	ClientCertPath string `yaml:"clientCertPath"`
+	// ClientKeyPath is the PEM-encoded private key paired with ClientCertPath.
+	ClientKeyPath string `yaml:"clientKeyPath"`
+	// GateVIP adds the VIP to the interface only while the health check passes, instead of at
+	// startup. Only supported with BGP, an IP address VIP and without leader election. Address
+	// must reach the local control plane without going through the VIP (for example
+	// https://localhost:6443/livez).
+	GateVIP bool `yaml:"gateVIP"`
 }
 
 // LoadBalancer contains the configuration of a load balancing instance
@@ -287,7 +317,7 @@ type LoadBalancer struct {
 	Name string `yaml:"name"`
 
 	// Ports exposed by a LoadBalancer
-	Ports []Port
+	Ports []Port `yaml:"ports"`
 
 	// BindToVip will bind the load balancer port to the VIP itself
 	BindToVip bool `yaml:"bindToVip"`
