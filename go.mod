@@ -1,6 +1,6 @@
 module github.com/kube-vip/kube-vip
 
-go 1.27.2
+go 1.27.5
 
 require (
 	github.com/cloudflare/ipvs v0.12.0
